@@ -729,6 +729,7 @@ impl VllmAdapter {
             id_task: self.task_seq,
             n_slots: 0,
             slots_busy: 0,
+            slots: Vec::new(),
             spec_depth: c.spec_positions.len(),
             // vLLM moves its token/latency counters per scheduler
             // iteration: while one request runs alone these window

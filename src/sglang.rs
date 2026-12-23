@@ -384,6 +384,7 @@ impl SglangAdapter {
             id_task: self.task_seq,
             n_slots: c.max_running as usize,
             slots_busy: c.running as usize,
+            slots: Vec::new(),
             spec_depth: 0,
             ttft_secs: 0.0,
             itl_sum: 0.0,

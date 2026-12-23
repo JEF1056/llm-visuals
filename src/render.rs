@@ -858,11 +858,17 @@ impl Renderer {
 
     fn render_header(&self, frame: &mut Frame, area: Rect, d: &Dashboard) {
         let phase = d.perf.phase;
-        let (badge_rgb, badge_txt) = match phase {
-            Phase::Idle => (pal::TEXT_MUTED, "IDLE"),
-            Phase::Prefill => (pal::MAGENTA, "PREFILL"),
-            Phase::Decode => (pal::CYAN, "DECODE"),
-            Phase::Busy => (pal::AMBER, "BUSY"),
+        let has_dec = d.perf.slot_rates.iter().any(|r| r.phase == Phase::Decode);
+        let has_prf = d.perf.slot_rates.iter().any(|r| r.phase == Phase::Prefill);
+        let (badge_rgb, badge_txt) = if has_dec && has_prf {
+            (pal::CYAN, "DEC+PRF")
+        } else {
+            match phase {
+                Phase::Idle => (pal::TEXT_MUTED, "IDLE"),
+                Phase::Prefill => (pal::MAGENTA, "PREFILL"),
+                Phase::Decode => (pal::CYAN, "DECODE"),
+                Phase::Busy => (pal::AMBER, "BUSY"),
+            }
         };
         let glow = if phase == Phase::Idle {
             0.55
@@ -1255,6 +1261,53 @@ impl Renderer {
                 Style::default().fg(pal::c(pal::AMBER)),
             ),
         ]));
+
+        // Per-slot breakdown when multiple slots are active/exposed.
+        if p.slot_rates.len() > 1 && lines.len() < h {
+            let max_rows = h.saturating_sub(lines.len());
+            for sr in p
+                .slot_rates
+                .iter()
+                .filter(|r| r.phase != Phase::Idle)
+                .take(max_rows)
+            {
+                let (tag, col, detail) = match sr.phase {
+                    Phase::Decode => (
+                        "DEC",
+                        pal::CYAN,
+                        format!(
+                            "{} tok/s · {} ctx",
+                            fmt_rate(sr.decode_tps),
+                            fmt_int(sr.ctx_used)
+                        ),
+                    ),
+                    Phase::Prefill => (
+                        "PRF",
+                        pal::MAGENTA,
+                        format!(
+                            "{} tok/s · {}/{}",
+                            fmt_rate(sr.prefill_tps),
+                            fmt_int(sr.prompt_processed),
+                            fmt_int(sr.prompt_tokens)
+                        ),
+                    ),
+                    _ => continue,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  S{} ", sr.id),
+                        Style::default().fg(pal::c(pal::TEXT_DIM)),
+                    ),
+                    Span::styled(
+                        format!("{tag:<4}"),
+                        Style::default()
+                            .fg(pal::c(col))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(detail, Style::default().fg(pal::c(pal::TEXT))),
+                ]));
+            }
+        }
 
         // Energy takes a sparkline row while two remain, or the lone row a
         // sparkline cannot use.
@@ -1892,10 +1945,40 @@ impl Renderer {
             }
         }
         if d.live.n_slots > 0 {
-            items.push(Span::styled(
-                format!("slots {}/{}", d.live.slots_busy, d.live.n_slots),
-                Style::default().fg(pal::c(pal::TEXT)),
-            ));
+            let label = if d.live.slots_busy > 1 && d.perf.slot_rates.len() > 1 {
+                let n_dec = d
+                    .perf
+                    .slot_rates
+                    .iter()
+                    .filter(|r| r.phase == Phase::Decode)
+                    .count();
+                let n_prf = d
+                    .perf
+                    .slot_rates
+                    .iter()
+                    .filter(|r| r.phase == Phase::Prefill)
+                    .count();
+                let mut parts = Vec::new();
+                if n_dec > 0 {
+                    parts.push(format!("{n_dec} DEC"));
+                }
+                if n_prf > 0 {
+                    parts.push(format!("{n_prf} PRF"));
+                }
+                if parts.is_empty() {
+                    format!("slots {}/{}", d.live.slots_busy, d.live.n_slots)
+                } else {
+                    format!(
+                        "slots {}/{} ({})",
+                        d.live.slots_busy,
+                        d.live.n_slots,
+                        parts.join(" · ")
+                    )
+                }
+            } else {
+                format!("slots {}/{}", d.live.slots_busy, d.live.n_slots)
+            };
+            items.push(Span::styled(label, Style::default().fg(pal::c(pal::TEXT))));
         }
         if let Some(m) = d.detected {
             if cmd_arg(&m.cmdline, "--flash-attn").is_some() || m.cmdline.contains(" -fa") {

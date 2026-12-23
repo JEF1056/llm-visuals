@@ -870,7 +870,7 @@ async fn poll_server(
             tokio::time::sleep(poll.max(Duration::from_secs(2))).await;
         }
     }
-    let mut metrics_ok = true;
+    let metrics_ok = true;
     let mut metrics_misses = 0u32;
     let mut experts_ok = true;
     let mut experts_misses = 0u32;
@@ -906,22 +906,23 @@ async fn poll_server(
                 None => {}
             }
         }
-        // Draft/MTP counters live on /metrics; skip once we know this server
-        // was started without --metrics. The same scrape fills decode when
-        // /slots left `n_decoded` out.
-        if metrics_ok {
+        // Draft/MTP counters live on /metrics; back off on transient misses
+        // instead of disabling permanently after 3 timeouts. The same scrape
+        // fills decode when /slots left `n_decoded` out.
+        let poll_metrics_now = metrics_ok && (metrics_misses < 3 || metrics_misses % 25 == 0);
+        if poll_metrics_now {
             match observe::poll_metrics(&host, port, &auth).await {
                 Some(m) => {
+                    metrics_misses = 0;
                     if let Some(stats) = stats_opt.as_mut() {
                         decode_fallback.apply(stats, m.tokens_predicted);
                     }
                     let _ = spec_tx.try_send((pid, m));
                 }
-                None => metrics_misses += 1,
+                None => metrics_misses = metrics_misses.saturating_add(1),
             }
-            if metrics_misses >= 3 {
-                metrics_ok = false;
-            }
+        } else if metrics_ok {
+            metrics_misses = metrics_misses.saturating_add(1);
         }
         if let Some(stats) = stats_opt {
             let _ = live_tx.try_send((pid, stats));
@@ -1764,7 +1765,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if headless && !args.demo && replay.is_none() {
+        // Run background dead-PID check and periodic rescan in TUI mode too.
+        if !args.demo && replay.is_none() {
             // Discovery runs on its own task and touches nothing; the pollers
             // and slots are rebuilt only when it finds a different set.
             if scan.as_ref().is_some_and(|h| h.is_finished()) {

@@ -1214,6 +1214,10 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
     }
     let p = process_name.to_lowercase();
     let c = cmdline.to_lowercase();
+    // Skip llama-server router processes; their child instances serve the real /metrics and /slots.
+    if p.contains("llama-server") && (c.contains("--models-preset") || c.contains("--models-dir")) {
+        return false;
+    }
     let keys = [
         "llama-server",
         "llama-cli",

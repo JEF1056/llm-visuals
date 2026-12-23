@@ -2,13 +2,13 @@
 //! history ring buffers for sparklines. Everything here comes from deltas of
 //! the server's own counters between polls, not from guessed constants.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::energy::ModelEnergy;
 use crate::gpu::{ClockReasons, GpuStats};
 use crate::host::HostSample;
-use crate::observe::{LiveStats, SpecMetrics};
+use crate::observe::{LiveStats, SlotSample, SpecMetrics};
 
 pub const HISTORY: usize = 240;
 const MAX_REQUESTS: usize = 32;
@@ -327,6 +327,36 @@ fn median(vals: &VecDeque<f32>) -> f32 {
     v[v.len() / 2]
 }
 
+/// Per-slot derived state for multi-slot backends (llama.cpp `/slots`).
+#[derive(Debug, Clone)]
+pub struct SlotRate {
+    pub id: usize,
+    pub id_task: i64,
+    pub phase: Phase,
+    pub decode_tps: f32,
+    pub prefill_tps: f32,
+    pub ctx_used: usize,
+    pub prompt_tokens: usize,
+    pub prompt_processed: usize,
+    pub decoded: usize,
+}
+
+impl Default for SlotRate {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            id_task: -1,
+            phase: Phase::Idle,
+            decode_tps: 0.0,
+            prefill_tps: 0.0,
+            ctx_used: 0,
+            prompt_tokens: 0,
+            prompt_processed: 0,
+            decoded: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PerfTracker {
     pub started: Instant,
@@ -334,6 +364,9 @@ pub struct PerfTracker {
     last_gpu: Option<Instant>,
     decode_win: RateWindow,
     prefill_win: RateWindow,
+    slot_prev: BTreeMap<usize, SlotSample>,
+    slot_wins: BTreeMap<usize, (RateWindow, RateWindow)>,
+    pub slot_rates: Vec<SlotRate>,
     decode_guard: RateGuard,
     prefill_guard: RateGuard,
     pub phase: Phase,
@@ -780,6 +813,9 @@ impl PerfTracker {
             last_gpu: None,
             decode_win: RateWindow::new(Duration::from_millis(1000)),
             prefill_win: RateWindow::new(Duration::from_millis(600)),
+            slot_prev: BTreeMap::new(),
+            slot_wins: BTreeMap::new(),
+            slot_rates: Vec::new(),
             decode_guard: RateGuard::new(DECODE_IMPOSSIBLE_TPS, true),
             prefill_guard: RateGuard::new(PREFILL_IMPOSSIBLE_TPS, false),
             phase: Phase::Idle,
@@ -873,6 +909,35 @@ impl PerfTracker {
         self.poll_ok = true;
         let Some((t0, prev)) = self.last_sample.clone() else {
             self.last_sample = Some((now, s.clone()));
+            if s.slots.len() > 1 {
+                self.slot_prev = s.slots.iter().map(|sl| (sl.id, sl.clone())).collect();
+                self.slot_rates = s
+                    .slots
+                    .iter()
+                    .map(|sl| {
+                        let phase = if !sl.processing {
+                            Phase::Idle
+                        } else if sl.decoded > 0 {
+                            Phase::Decode
+                        } else {
+                            Phase::Prefill
+                        };
+                        SlotRate {
+                            id: sl.id,
+                            id_task: sl.id_task,
+                            phase,
+                            decode_tps: 0.0,
+                            prefill_tps: 0.0,
+                            ctx_used: sl.prompt_tokens.max(sl.cache_tokens + sl.prompt_processed)
+                                + sl.decoded,
+                            prompt_tokens: sl.prompt_tokens,
+                            prompt_processed: sl.prompt_processed,
+                            decoded: sl.decoded,
+                        }
+                    })
+                    .collect();
+                self.slot_rates.sort_by_key(|r| r.id);
+            }
             if s.processing {
                 let mut rec = RequestRecord::new(s.id_task, now, s);
                 rec.attached_after = Some(s.decoded);
@@ -883,6 +948,7 @@ impl PerfTracker {
         };
         let dt = (now - t0).as_secs_f32().max(1e-3);
 
+        let multi_slot = s.slots.len() > 1;
         let new_request = s.id_task != prev.id_task
             || (s.processing && !prev.processing)
             || (s.processing && s.decoded < prev.decoded);
@@ -960,32 +1026,136 @@ impl PerfTracker {
             }
             self.current = Some(RequestRecord::new(s.id_task, now, s));
             self.session_requests += 1;
-            self.decode_win.clear();
-            self.prefill_win.clear();
+            if !multi_slot {
+                self.decode_win.clear();
+                self.prefill_win.clear();
+            }
         }
 
-        // Deltas only make sense within one request.
-        let same = !new_request;
-        let d_dec = if same {
-            s.decoded.saturating_sub(prev.decoded)
+        // Deltas only make sense within one request (or summed per slot when multi-slot).
+        let (d_dec, d_pre, phase) = if multi_slot {
+            let mut sum_dec = 0usize;
+            let mut sum_pre = 0usize;
+            let mut any_dec = false;
+            let mut any_pre = false;
+            let mut rates = Vec::with_capacity(s.slots.len());
+            let mut next_prev = BTreeMap::new();
+            for slot in &s.slots {
+                let prev_slot = self.slot_prev.get(&slot.id);
+                let same_task = prev_slot.is_some_and(|p| {
+                    p.id_task == slot.id_task
+                        && p.processing
+                        && slot.processing
+                        && slot.decoded >= p.decoded
+                });
+                let sd_dec = if same_task {
+                    slot.decoded.saturating_sub(prev_slot.unwrap().decoded)
+                } else if slot.processing {
+                    slot.decoded
+                } else {
+                    0
+                };
+                let sd_pre = if same_task {
+                    slot.prompt_processed
+                        .saturating_sub(prev_slot.unwrap().prompt_processed)
+                } else if slot.processing {
+                    slot.prompt_processed
+                } else {
+                    0
+                };
+                let (dec_win, pre_win) = self.slot_wins.entry(slot.id).or_insert_with(|| {
+                    (
+                        RateWindow::new(Duration::from_millis(1000)),
+                        RateWindow::new(Duration::from_millis(600)),
+                    )
+                });
+                if !slot.processing || !same_task {
+                    dec_win.clear();
+                    pre_win.clear();
+                }
+                if slot.processing {
+                    dec_win.push(t0, now, sd_dec);
+                    pre_win.push(t0, now, sd_pre);
+                }
+                let sp = if !slot.processing {
+                    Phase::Idle
+                } else if sd_dec > 0 || (slot.decoded > 0 && sd_pre == 0) {
+                    Phase::Decode
+                } else {
+                    Phase::Prefill
+                };
+                if sp == Phase::Decode {
+                    any_dec = true;
+                } else if sp == Phase::Prefill {
+                    any_pre = true;
+                }
+                sum_dec += sd_dec;
+                sum_pre += sd_pre;
+                rates.push(SlotRate {
+                    id: slot.id,
+                    id_task: slot.id_task,
+                    phase: sp,
+                    decode_tps: if slot.processing {
+                        dec_win.rate(now)
+                    } else {
+                        0.0
+                    },
+                    prefill_tps: if slot.processing {
+                        pre_win.rate(now)
+                    } else {
+                        0.0
+                    },
+                    ctx_used: slot
+                        .prompt_tokens
+                        .max(slot.cache_tokens + slot.prompt_processed)
+                        + slot.decoded,
+                    prompt_tokens: slot.prompt_tokens,
+                    prompt_processed: slot.prompt_processed,
+                    decoded: slot.decoded,
+                });
+                next_prev.insert(slot.id, slot.clone());
+            }
+            rates.sort_by_key(|r| r.id);
+            self.slot_rates = rates;
+            self.slot_prev = next_prev;
+            let agg_phase = if !s.processing {
+                Phase::Idle
+            } else if any_dec && (sum_dec > 0 || !any_pre) {
+                Phase::Decode
+            } else if any_pre {
+                Phase::Prefill
+            } else {
+                Phase::Idle
+            };
+            (sum_dec, sum_pre, agg_phase)
         } else {
-            s.decoded
-        };
-        let d_pre = if same {
-            s.prompt_processed.saturating_sub(prev.prompt_processed)
-        } else {
-            s.prompt_processed
+            self.slot_prev.clear();
+            self.slot_wins.clear();
+            self.slot_rates.clear();
+            let same = !new_request;
+            let d_dec = if same {
+                s.decoded.saturating_sub(prev.decoded)
+            } else {
+                s.decoded
+            };
+            let d_pre = if same {
+                s.prompt_processed.saturating_sub(prev.prompt_processed)
+            } else {
+                s.prompt_processed
+            };
+            let phase = if !s.processing {
+                Phase::Idle
+            } else if s.phase_unknown {
+                Phase::Busy
+            } else if d_dec > 0 || (s.decoded > 0 && d_pre == 0) {
+                Phase::Decode
+            } else {
+                Phase::Prefill
+            };
+            (d_dec, d_pre, phase)
         };
 
-        self.phase = if !s.processing {
-            Phase::Idle
-        } else if s.phase_unknown {
-            Phase::Busy
-        } else if d_dec > 0 || (s.decoded > 0 && d_pre == 0) {
-            Phase::Decode
-        } else {
-            Phase::Prefill
-        };
+        self.phase = phase;
 
         // Windowed rates: steady under bursty speculative decoding, and they
         // fall to zero within a second of the counter stopping.
@@ -1971,5 +2141,166 @@ mod tests {
         assert_eq!(pk.0, 0.9, "held");
         hold_peak(&mut pk, 0.2, now + Duration::from_millis(2000), 0.5);
         assert!(pk.0 < 0.9 && pk.0 >= 0.2, "decayed to {}", pk.0);
+    }
+
+    #[test]
+    fn multi_slot_tracks_concurrent_decode_and_prefill() {
+        let mut p = PerfTracker::new();
+        let t0 = Instant::now();
+        let make = |slots: Vec<SlotSample>| LiveStats {
+            processing: slots.iter().any(|sl| sl.processing),
+            id_task: slots
+                .iter()
+                .find(|sl| sl.processing)
+                .map(|sl| sl.id_task)
+                .unwrap_or(-1),
+            n_slots: slots.len(),
+            slots_busy: slots.iter().filter(|sl| sl.processing).count(),
+            slots,
+            ..LiveStats::default()
+        };
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    prompt_tokens: 1000,
+                    prompt_processed: 1000,
+                    decoded: 10,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: true,
+                    prompt_tokens: 4000,
+                    prompt_processed: 512,
+                    decoded: 0,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0,
+        );
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    prompt_tokens: 1000,
+                    prompt_processed: 1000,
+                    decoded: 20,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: true,
+                    prompt_tokens: 4000,
+                    prompt_processed: 1536,
+                    decoded: 0,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0 + Duration::from_millis(500),
+        );
+        assert!(p.decode_tps > 0.0, "decode_tps={}", p.decode_tps);
+        assert!(p.prefill_tps > 0.0, "prefill_tps={}", p.prefill_tps);
+        assert_eq!(p.slot_rates.len(), 2);
+        assert_eq!(p.slot_rates[0].phase, Phase::Decode);
+        assert_eq!(p.slot_rates[1].phase, Phase::Prefill);
+        assert!((p.slot_rates[0].decode_tps - 20.0).abs() < 0.1);
+        assert!((p.slot_rates[1].prefill_tps - 2048.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn multi_slot_aggregates_decode_and_keeps_running_slot() {
+        let mut p = PerfTracker::new();
+        let t0 = Instant::now();
+        let make = |slots: Vec<SlotSample>| LiveStats {
+            processing: slots.iter().any(|sl| sl.processing),
+            id_task: slots
+                .iter()
+                .find(|sl| sl.processing)
+                .map(|sl| sl.id_task)
+                .unwrap_or(-1),
+            n_slots: slots.len(),
+            slots_busy: slots.iter().filter(|sl| sl.processing).count(),
+            slots,
+            ..LiveStats::default()
+        };
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    decoded: 10,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: true,
+                    decoded: 10,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0,
+        );
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    decoded: 20,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: true,
+                    decoded: 30,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0 + Duration::from_millis(500),
+        );
+        assert!((p.decode_tps - 60.0).abs() < 0.1, "decode_tps={}", p.decode_tps);
+        // Slot 1 finishes while slot 0 keeps decoding: aggregate must stay non-zero.
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    decoded: 30,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: false,
+                    decoded: 30,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0 + Duration::from_millis(1000),
+        );
+        assert!(p.decode_tps > 0.0, "decode_tps={}", p.decode_tps);
+        assert_eq!(p.slot_rates[0].phase, Phase::Decode);
+        assert_eq!(p.slot_rates[1].phase, Phase::Idle);
     }
 }

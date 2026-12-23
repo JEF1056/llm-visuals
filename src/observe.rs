@@ -75,6 +75,19 @@ fn http_request(host: &str, port: u16, path: &str, auth: &HttpAuth, accept: &str
     )
 }
 
+/// Per-slot snapshot from llama.cpp `/slots`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SlotSample {
+    pub id: usize,
+    pub id_task: i64,
+    pub processing: bool,
+    pub prompt_tokens: usize,
+    pub prompt_processed: usize,
+    pub cache_tokens: usize,
+    pub decoded: usize,
+    pub decoded_present: bool,
+}
+
 /// Live numbers from an inference HTTP API (llama.cpp /slots, etc.).
 #[derive(Debug, Clone, Default)]
 pub struct LiveStats {
@@ -101,6 +114,8 @@ pub struct LiveStats {
     pub id_task: i64,
     pub n_slots: usize,
     pub slots_busy: usize,
+    /// Per-slot snapshots when the backend exposes individual slots (llama.cpp `/slots`).
+    pub slots: Vec<SlotSample>,
     /// Speculative positions the serving backend reports (vLLM MTP depth);
     /// llama.cpp slots don't report this, so it stays 0 there.
     pub spec_depth: usize,
@@ -420,17 +435,43 @@ pub fn parse_llama_props(body: &str) -> Option<LlamaProps> {
     })
 }
 
+fn parse_slot_sample(slot: &Value, fallback_id: usize) -> SlotSample {
+    let u = |k: &str| slot.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    let decoded_field = match slot.get("next_token") {
+        Some(Value::Array(a)) => a.first().and_then(|t| t.get("n_decoded")),
+        Some(Value::Object(o)) => o.get("n_decoded"),
+        _ => None,
+    };
+    let decoded = decoded_field.and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    let decoded_present = decoded_field.and_then(|x| x.as_u64()).is_some();
+    SlotSample {
+        id: slot
+            .get("id")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(fallback_id),
+        id_task: slot.get("id_task").and_then(|x| x.as_i64()).unwrap_or(-1),
+        processing: slot
+            .get("is_processing")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        prompt_tokens: u("n_prompt_tokens"),
+        prompt_processed: u("n_prompt_tokens_processed"),
+        cache_tokens: u("n_prompt_tokens_cache"),
+        decoded,
+        decoded_present,
+    }
+}
+
 pub fn parse_slots(body: &str) -> Option<LiveStats> {
     let v: Value = serde_json::from_str(body).ok()?;
-    let (slot, n_slots, busy) = if let Some(arr) = v.as_array() {
-        let busy = arr
+    let (slot, n_slots, busy, slots) = if let Some(arr) = v.as_array() {
+        let slots: Vec<SlotSample> = arr
             .iter()
-            .filter(|s| {
-                s.get("is_processing")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false)
-            })
-            .count();
+            .enumerate()
+            .map(|(i, s)| parse_slot_sample(s, i))
+            .collect();
+        let busy = slots.iter().filter(|s| s.processing).count();
         // Prefer the busy slot so multi-slot servers show the live request.
         let pick = arr
             .iter()
@@ -440,13 +481,11 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
                     .unwrap_or(false)
             })
             .or_else(|| arr.first())?;
-        (pick, arr.len(), busy)
+        (pick, arr.len(), busy, slots)
     } else {
-        let busy = v
-            .get("is_processing")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        (&v, 1, usize::from(busy))
+        let sample = parse_slot_sample(&v, 0);
+        let busy = usize::from(sample.processing);
+        (&v, 1, busy, vec![sample])
     };
     let u = |k: &str| slot.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let processing = slot
@@ -481,6 +520,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         id_task: slot.get("id_task").and_then(|x| x.as_i64()).unwrap_or(-1),
         n_slots,
         slots_busy: busy,
+        slots,
         spec_depth: 0,
         // llama.cpp exposes no server-side timing histograms.
         ttft_secs: 0.0,
@@ -1071,6 +1111,31 @@ mod tests {
         assert_eq!(s.id_task, 2);
         assert_eq!(s.slots_busy, 1);
         assert_eq!(s.n_slots, 2);
+        assert_eq!(s.slots.len(), 2);
+        assert_eq!(s.slots[0].id, 0);
+        assert!(!s.slots[0].processing);
+        assert_eq!(s.slots[1].id, 1);
+        assert!(s.slots[1].processing);
+    }
+
+    #[test]
+    fn parses_concurrent_decode_and_prefill_slots() {
+        let body = r#"[
+            {"id":0,"is_processing":true,"id_task":10,"n_ctx":4096,"n_prompt_tokens":100,"n_prompt_tokens_processed":100,"n_prompt_tokens_cache":80,"next_token":[{"n_decoded":42}]},
+            {"id":1,"is_processing":true,"id_task":11,"n_ctx":4096,"n_prompt_tokens":2000,"n_prompt_tokens_processed":512,"n_prompt_tokens_cache":0,"next_token":[{"n_decoded":0}]}
+        ]"#;
+        let s = parse_slots(body).expect("slots");
+        assert_eq!(s.n_slots, 2);
+        assert_eq!(s.slots_busy, 2);
+        assert_eq!(s.slots.len(), 2);
+        assert_eq!(s.slots[0].id_task, 10);
+        assert_eq!(s.slots[0].decoded, 42);
+        assert!(s.slots[0].decoded_present);
+        assert_eq!(s.slots[0].cache_tokens, 80);
+        assert_eq!(s.slots[1].id_task, 11);
+        assert_eq!(s.slots[1].prompt_tokens, 2000);
+        assert_eq!(s.slots[1].prompt_processed, 512);
+        assert_eq!(s.slots[1].decoded, 0);
     }
 
     #[tokio::test]
