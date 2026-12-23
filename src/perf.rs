@@ -335,10 +335,15 @@ pub struct SlotRate {
     pub phase: Phase,
     pub decode_tps: f32,
     pub prefill_tps: f32,
+    pub peak_decode_tps: f32,
+    pub peak_prefill_tps: f32,
     pub ctx_used: usize,
     pub prompt_tokens: usize,
     pub prompt_processed: usize,
+    pub cache_tokens: usize,
     pub decoded: usize,
+    pub decode_hist: VecDeque<f32>,
+    pub prefill_hist: VecDeque<f32>,
 }
 
 impl Default for SlotRate {
@@ -349,10 +354,15 @@ impl Default for SlotRate {
             phase: Phase::Idle,
             decode_tps: 0.0,
             prefill_tps: 0.0,
+            peak_decode_tps: 0.0,
+            peak_prefill_tps: 0.0,
             ctx_used: 0,
             prompt_tokens: 0,
             prompt_processed: 0,
+            cache_tokens: 0,
             decoded: 0,
+            decode_hist: VecDeque::with_capacity(HISTORY),
+            prefill_hist: VecDeque::with_capacity(HISTORY),
         }
     }
 }
@@ -926,13 +936,13 @@ impl PerfTracker {
                             id: sl.id,
                             id_task: sl.id_task,
                             phase,
-                            decode_tps: 0.0,
-                            prefill_tps: 0.0,
                             ctx_used: sl.prompt_tokens.max(sl.cache_tokens + sl.prompt_processed)
                                 + sl.decoded,
                             prompt_tokens: sl.prompt_tokens,
                             prompt_processed: sl.prompt_processed,
+                            cache_tokens: sl.cache_tokens,
                             decoded: sl.decoded,
+                            ..SlotRate::default()
                         }
                     })
                     .collect();
@@ -1065,8 +1075,10 @@ impl PerfTracker {
                 };
                 let (dec_win, pre_win) = self.slot_wins.entry(slot.id).or_insert_with(|| {
                     (
-                        RateWindow::new(Duration::from_millis(1000)),
-                        RateWindow::new(Duration::from_millis(600)),
+                        // 4s windows keep chunked prefills (~3.5s/chunk) and starved
+                        // decodes from dropping to 0 tok/s between updates.
+                        RateWindow::new(Duration::from_millis(4000)),
+                        RateWindow::new(Duration::from_millis(4000)),
                     )
                 });
                 if !slot.processing || !same_task {
@@ -1077,6 +1089,61 @@ impl PerfTracker {
                     dec_win.push(t0, now, sd_dec);
                     pre_win.push(t0, now, sd_pre);
                 }
+                let prev_rate = self.slot_rates.iter().find(|r| r.id == slot.id);
+                let (mut decode_tps, mut prefill_tps, mut peak_dec, mut peak_pre, mut dhist, mut phist) =
+                    if let Some(pr) = prev_rate {
+                        if same_task {
+                            (
+                                pr.decode_tps,
+                                pr.prefill_tps,
+                                pr.peak_decode_tps,
+                                pr.peak_prefill_tps,
+                                pr.decode_hist.clone(),
+                                pr.prefill_hist.clone(),
+                            )
+                        } else {
+                            (
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                pr.decode_hist.clone(),
+                                pr.prefill_hist.clone(),
+                            )
+                        }
+                    } else {
+                        (
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            VecDeque::with_capacity(HISTORY),
+                            VecDeque::with_capacity(HISTORY),
+                        )
+                    };
+                if slot.processing {
+                    let dec_raw = dec_win.rate(now);
+                    let pre_raw = pre_win.rate(now);
+                    let ema = |prev: f32, x: f32, up: f32, down: f32| -> f32 {
+                        let a = if x > prev { up } else { down };
+                        prev + (x - prev) * a
+                    };
+                    decode_tps = ema(decode_tps, dec_raw, 0.5, 0.2);
+                    prefill_tps = ema(prefill_tps, pre_raw, 0.5, 0.2);
+                    if decode_tps < 0.05 {
+                        decode_tps = 0.0;
+                    }
+                    if prefill_tps < 0.5 {
+                        prefill_tps = 0.0;
+                    }
+                    peak_dec = peak_dec.max(decode_tps).max(dec_raw);
+                    peak_pre = peak_pre.max(prefill_tps).max(pre_raw);
+                } else {
+                    decode_tps = 0.0;
+                    prefill_tps = 0.0;
+                }
+                push(&mut dhist, decode_tps);
+                push(&mut phist, prefill_tps);
                 let sp = if !slot.processing {
                     Phase::Idle
                 } else if sd_dec > 0 || (slot.decoded > 0 && sd_pre == 0) {
@@ -1095,23 +1162,20 @@ impl PerfTracker {
                     id: slot.id,
                     id_task: slot.id_task,
                     phase: sp,
-                    decode_tps: if slot.processing {
-                        dec_win.rate(now)
-                    } else {
-                        0.0
-                    },
-                    prefill_tps: if slot.processing {
-                        pre_win.rate(now)
-                    } else {
-                        0.0
-                    },
+                    decode_tps,
+                    prefill_tps,
+                    peak_decode_tps: peak_dec,
+                    peak_prefill_tps: peak_pre,
                     ctx_used: slot
                         .prompt_tokens
                         .max(slot.cache_tokens + slot.prompt_processed)
                         + slot.decoded,
                     prompt_tokens: slot.prompt_tokens,
                     prompt_processed: slot.prompt_processed,
+                    cache_tokens: slot.cache_tokens,
                     decoded: slot.decoded,
+                    decode_hist: dhist,
+                    prefill_hist: phist,
                 });
                 next_prev.insert(slot.id, slot.clone());
             }
@@ -2214,8 +2278,57 @@ mod tests {
         assert_eq!(p.slot_rates.len(), 2);
         assert_eq!(p.slot_rates[0].phase, Phase::Decode);
         assert_eq!(p.slot_rates[1].phase, Phase::Prefill);
-        assert!((p.slot_rates[0].decode_tps - 20.0).abs() < 0.1);
-        assert!((p.slot_rates[1].prefill_tps - 2048.0).abs() < 1.0);
+        assert!(
+            p.slot_rates[0].decode_tps > 0.0,
+            "s0 dec={}",
+            p.slot_rates[0].decode_tps
+        );
+        assert!(
+            p.slot_rates[1].prefill_tps > 0.0,
+            "s1 pre={}",
+            p.slot_rates[1].prefill_tps
+        );
+        assert!((p.slot_rates[0].peak_decode_tps - 20.0).abs() < 0.1);
+        assert!((p.slot_rates[1].peak_prefill_tps - 2048.0).abs() < 1.0);
+        assert!(!p.slot_rates[0].decode_hist.is_empty());
+        assert!(!p.slot_rates[1].prefill_hist.is_empty());
+
+        // Across a 2s gap with no new chunk, the 4s window + EMA keep rates non-zero.
+        p.observe(
+            &make(vec![
+                SlotSample {
+                    id: 0,
+                    id_task: 1,
+                    processing: true,
+                    prompt_tokens: 1000,
+                    prompt_processed: 1000,
+                    decoded: 20,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+                SlotSample {
+                    id: 1,
+                    id_task: 2,
+                    processing: true,
+                    prompt_tokens: 4000,
+                    prompt_processed: 1536,
+                    decoded: 0,
+                    decoded_present: true,
+                    ..Default::default()
+                },
+            ]),
+            t0 + Duration::from_millis(2500),
+        );
+        assert!(
+            p.slot_rates[0].decode_tps > 0.0,
+            "s0 should stay non-zero across 2s gap, got {}",
+            p.slot_rates[0].decode_tps
+        );
+        assert!(
+            p.slot_rates[1].prefill_tps > 0.0,
+            "s1 should stay non-zero across 2s gap, got {}",
+            p.slot_rates[1].prefill_tps
+        );
     }
 
     #[test]

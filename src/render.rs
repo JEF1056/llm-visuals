@@ -228,6 +228,7 @@ impl Renderer {
             ViewMode::Models => self.render_compare(frame, rows[2], d),
             ViewMode::Bandwidth => self.render_bandwidth(frame, rows[2], d),
             ViewMode::Gpus => self.render_gpu_info(frame, rows[2], d),
+            ViewMode::Slots => self.render_slots(frame, rows[2], d),
             _ => self.render_panels(frame, rows[2], d),
         }
         // A fresh alert has the key row to itself for a while: the panels
@@ -773,6 +774,7 @@ impl Renderer {
             | ViewMode::Balance
             | ViewMode::Bandwidth
             | ViewMode::Gpus
+            | ViewMode::Slots
             | ViewMode::Models => vec![
                 Constraint::Length(0),
                 Constraint::Length(ctx_h),
@@ -1146,6 +1148,246 @@ impl Renderer {
     }
 
     // -----------------------------------------------------------------------
+    // Slots
+    // -----------------------------------------------------------------------
+
+    fn render_slots(&self, frame: &mut Frame, area: Rect, d: &Dashboard) {
+        let slots = &d.perf.slot_rates;
+        if slots.is_empty() {
+            let block = panel(" ◆ SLOTS ", pal::CYAN);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.height == 0 || inner.width < 12 {
+                return;
+            }
+            let lines = vec![
+                Line::from(Span::styled(
+                    "single-slot or non-slot backend (no per-slot /slots breakdown)",
+                    Style::default().fg(pal::c(pal::TEXT_DIM)),
+                )),
+                Line::from(vec![
+                    Span::styled("aggregate  ", Style::default().fg(pal::c(pal::TEXT_MUTED))),
+                    Span::styled(
+                        format!("{} tok/s dec", fmt_rate(d.perf.decode_tps_smooth)),
+                        Style::default().fg(pal::c(pal::CYAN)),
+                    ),
+                    Span::styled("  ·  ", Style::default().fg(pal::c(pal::TEXT_MUTED))),
+                    Span::styled(
+                        format!("{} tok/s pre", fmt_rate(d.perf.prefill_tps_smooth)),
+                        Style::default().fg(pal::c(pal::MAGENTA)),
+                    ),
+                ]),
+            ];
+            frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+            return;
+        }
+
+        let n = slots.len();
+        let use_cols = area.width >= 120 && n <= 4;
+        let chunks = if use_cols {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints(vec![Constraint::Ratio(1, n as u32); n])
+                .split(area)
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(vec![Constraint::Ratio(1, n as u32); n])
+                .split(area)
+        };
+
+        let ctx_max = d.live.ctx_max.max(1);
+        for (sr, card) in slots.iter().zip(chunks.iter()) {
+            let (badge, accent) = match sr.phase {
+                Phase::Decode => ("DECODE", pal::CYAN),
+                Phase::Prefill => ("PREFILL", pal::MAGENTA),
+                Phase::Busy => ("BUSY", pal::AMBER),
+                Phase::Idle => ("IDLE", pal::TEXT_MUTED),
+            };
+            let title = format!(" ◆ SLOT {} · task {} · {} ", sr.id, sr.id_task, badge);
+            let block = panel(&title, accent);
+            let inner = block.inner(*card);
+            frame.render_widget(block, *card);
+            if inner.height < 2 || inner.width < 16 {
+                continue;
+            }
+            let w = inner.width as usize;
+            let h = inner.height as usize;
+            let mut lines: Vec<Line> = Vec::with_capacity(h);
+
+            let (hero_rate, hero_label, hero_ramp) = match sr.phase {
+                Phase::Prefill => (sr.prefill_tps, "PREFILL", pal::PREFILL),
+                Phase::Decode => (sr.decode_tps, "DECODE", pal::FLOW),
+                _ => (0.0, "IDLE", pal::FLOW),
+            };
+
+            if h >= 4 {
+                let digits = big_digits(fmt_rate_short(hero_rate));
+                let digit_w = digits[0].chars().count();
+                let stat_col = digit_w + 14;
+                let right_stats = [
+                    (
+                        "decode",
+                        format!("{} tok/s (pk {})", fmt_rate(sr.decode_tps), fmt_rate(sr.peak_decode_tps)),
+                        pal::CYAN,
+                    ),
+                    (
+                        "prefill",
+                        format!("{} tok/s (pk {})", fmt_rate(sr.prefill_tps), fmt_rate(sr.peak_prefill_tps)),
+                        pal::MAGENTA,
+                    ),
+                    (
+                        "tokens",
+                        format!(
+                            "{} gen · {} cached",
+                            fmt_int(sr.decoded),
+                            fmt_int(sr.cache_tokens)
+                        ),
+                        pal::TEXT,
+                    ),
+                ];
+                for (row, glyph_row) in digits.iter().enumerate() {
+                    let mut spans: Vec<Span> = Vec::new();
+                    for (i, ch) in glyph_row.chars().enumerate() {
+                        let x = i as f32 / digit_w.max(1) as f32;
+                        let col = if hero_rate > 0.0 {
+                            pal::gradient_color(hero_ramp, 0.25 + 0.7 * x)
+                        } else {
+                            pal::c(pal::TEXT_MUTED)
+                        };
+                        spans.push(Span::styled(ch.to_string(), Style::default().fg(col)));
+                    }
+                    spans.push(Span::raw("  "));
+                    let lbl = match row {
+                        0 => "tok/s",
+                        1 => hero_label,
+                        _ => "",
+                    };
+                    spans.push(Span::styled(
+                        format!("{lbl:<10}"),
+                        Style::default().fg(pal::c(if row == 1 { accent } else { pal::TEXT_DIM })),
+                    ));
+                    if stat_col + 22 <= w {
+                        let (k, v, c) = &right_stats[row];
+                        spans.push(Span::styled(
+                            format!("{k:<8}"),
+                            Style::default().fg(pal::c(pal::TEXT_DIM)),
+                        ));
+                        spans.push(Span::styled(v.clone(), Style::default().fg(pal::c(*c))));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+
+            // Context / prefill bar.
+            if lines.len() < h {
+                let pct_ctx = (sr.ctx_used as f32 / ctx_max as f32).clamp(0.0, 1.0);
+                let pct_pre = if sr.prompt_tokens > 0 {
+                    (sr.prompt_processed as f32 / sr.prompt_tokens as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (label, frac, bar_col) = if sr.phase == Phase::Prefill && sr.prompt_tokens > 0 {
+                    (
+                        format!(
+                            "prefill {}/{} ({:.0}%)",
+                            fmt_int(sr.prompt_processed),
+                            fmt_int(sr.prompt_tokens),
+                            pct_pre * 100.0
+                        ),
+                        pct_pre,
+                        pal::MAGENTA,
+                    )
+                } else {
+                    (
+                        format!(
+                            "ctx {}/{} ({:.1}%)",
+                            fmt_int(sr.ctx_used),
+                            fmt_int(d.live.ctx_max),
+                            pct_ctx * 100.0
+                        ),
+                        pct_ctx,
+                        pal::TEAL,
+                    )
+                };
+                let bar_w = w.saturating_sub(label.chars().count() + 2).min(60);
+                let filled = (bar_w as f32 * frac).round() as usize;
+                let mut bar_spans = Vec::new();
+                if bar_w >= 4 {
+                    bar_spans.push(Span::styled(
+                        "█".repeat(filled),
+                        Style::default().fg(pal::c(bar_col)),
+                    ));
+                    bar_spans.push(Span::styled(
+                        "░".repeat(bar_w.saturating_sub(filled)),
+                        Style::default().fg(pal::c(pal::TEXT_MUTED)),
+                    ));
+                    bar_spans.push(Span::raw("  "));
+                }
+                bar_spans.push(Span::styled(label, Style::default().fg(pal::c(pal::TEXT))));
+                lines.push(Line::from(bar_spans));
+            }
+
+            // Per-slot decode & prefill sparklines fill the remaining height.
+            let remaining = h.saturating_sub(lines.len());
+            if remaining >= 2 {
+                let pre_rows = (remaining / 2).max(1);
+                let dec_rows = remaining - pre_rows;
+                let label_w = 8;
+                let spark_w = w.saturating_sub(label_w);
+                let dec_max = sr.peak_decode_tps.max(10.0);
+                let dec: Vec<f32> = sr.decode_hist.iter().copied().collect();
+                for (i, r) in sparkline(&dec, spark_w, dec_rows, dec_max, pal::FLOW)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let label = if i == 0 {
+                        Span::styled(
+                            format!("{:<8}", "decode"),
+                            Style::default().fg(pal::c(pal::CYAN)),
+                        )
+                    } else if i == dec_rows - 1 {
+                        Span::styled(
+                            format!("{:>7} ", fmt_rate(dec_max)),
+                            Style::default().fg(pal::c(pal::TEXT_MUTED)),
+                        )
+                    } else {
+                        Span::raw(" ".repeat(label_w))
+                    };
+                    let mut spans = vec![label];
+                    spans.extend(r);
+                    lines.push(Line::from(spans));
+                }
+                let pre_max = sr.peak_prefill_tps.max(100.0);
+                let pre: Vec<f32> = sr.prefill_hist.iter().copied().collect();
+                for (i, r) in sparkline(&pre, spark_w, pre_rows, pre_max, pal::PREFILL)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let label = if i == 0 {
+                        Span::styled(
+                            format!("{:<8}", "prefill"),
+                            Style::default().fg(pal::c(pal::MAGENTA)),
+                        )
+                    } else if i == pre_rows - 1 {
+                        Span::styled(
+                            format!("{:>7} ", fmt_rate(pre_max)),
+                            Style::default().fg(pal::c(pal::TEXT_MUTED)),
+                        )
+                    } else {
+                        Span::raw(" ".repeat(label_w))
+                    };
+                    let mut spans = vec![label];
+                    spans.extend(r);
+                    lines.push(Line::from(spans));
+                }
+            }
+
+            frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Throughput
     // -----------------------------------------------------------------------
 
@@ -1233,7 +1475,39 @@ impl Renderer {
                     format!("{k:<8}"),
                     Style::default().fg(pal::c(pal::TEXT_DIM)),
                 ));
-                spans.push(Span::styled(v.clone(), Style::default().fg(pal::c(*c))));
+                spans.push(Span::styled(format!("{:<14}", v), Style::default().fg(pal::c(*c))));
+            }
+            if stat_col + 44 <= w && p.slot_rates.len() > 1 {
+                if let Some(sr) = p.slot_rates.get(row) {
+                    let (tag, col, text) = match sr.phase {
+                        Phase::Decode => (
+                            "DEC",
+                            pal::CYAN,
+                            format!("{} tok/s", fmt_rate(sr.decode_tps)),
+                        ),
+                        Phase::Prefill => (
+                            "PRF",
+                            pal::MAGENTA,
+                            format!("{} tok/s", fmt_rate(sr.prefill_tps)),
+                        ),
+                        _ => ("IDLE", pal::TEXT_MUTED, String::new()),
+                    };
+                    spans.push(Span::styled(
+                        format!("  S{} ", sr.id),
+                        Style::default().fg(pal::c(pal::TEXT_DIM)),
+                    ));
+                    spans.push(Span::styled(
+                        format!("{tag:<4} "),
+                        Style::default().fg(pal::c(col)).add_modifier(if sr.phase == Phase::Idle {
+                            Modifier::empty()
+                        } else {
+                            Modifier::BOLD
+                        }),
+                    ));
+                    if !text.is_empty() {
+                        spans.push(Span::styled(text, Style::default().fg(pal::c(pal::TEXT))));
+                    }
+                }
             }
             lines.push(Line::from(spans));
         }
@@ -1265,33 +1539,47 @@ impl Renderer {
         // Per-slot breakdown when multiple slots are active/exposed.
         if p.slot_rates.len() > 1 && lines.len() < h {
             let max_rows = h.saturating_sub(lines.len());
-            for sr in p
-                .slot_rates
-                .iter()
-                .filter(|r| r.phase != Phase::Idle)
-                .take(max_rows)
-            {
+            for sr in p.slot_rates.iter().take(max_rows) {
                 let (tag, col, detail) = match sr.phase {
                     Phase::Decode => (
                         "DEC",
                         pal::CYAN,
                         format!(
-                            "{} tok/s · {} ctx",
+                            "{} tok/s (pk {}) · {} gen · {} ctx",
                             fmt_rate(sr.decode_tps),
+                            fmt_rate(sr.peak_decode_tps),
+                            fmt_int(sr.decoded),
                             fmt_int(sr.ctx_used)
                         ),
                     ),
-                    Phase::Prefill => (
-                        "PRF",
-                        pal::MAGENTA,
-                        format!(
-                            "{} tok/s · {}/{}",
-                            fmt_rate(sr.prefill_tps),
-                            fmt_int(sr.prompt_processed),
-                            fmt_int(sr.prompt_tokens)
-                        ),
+                    Phase::Prefill => {
+                        let pct = if sr.prompt_tokens > 0 {
+                            (sr.prompt_processed as f32 / sr.prompt_tokens as f32 * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        (
+                            "PRF",
+                            pal::MAGENTA,
+                            format!(
+                                "{} tok/s · {}/{} ({:.0}%)",
+                                fmt_rate(sr.prefill_tps),
+                                fmt_int(sr.prompt_processed),
+                                fmt_int(sr.prompt_tokens),
+                                pct
+                            ),
+                        )
+                    }
+                    _ => (
+                        "IDLE",
+                        pal::TEXT_MUTED,
+                        if sr.ctx_used > 0 {
+                            format!("{} ctx", fmt_int(sr.ctx_used))
+                        } else {
+                            String::new()
+                        },
                     ),
-                    _ => continue,
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -1299,12 +1587,21 @@ impl Renderer {
                         Style::default().fg(pal::c(pal::TEXT_DIM)),
                     ),
                     Span::styled(
-                        format!("{tag:<4}"),
-                        Style::default()
-                            .fg(pal::c(col))
-                            .add_modifier(Modifier::BOLD),
+                        format!("{tag:<4} "),
+                        Style::default().fg(pal::c(col)).add_modifier(if sr.phase == Phase::Idle {
+                            Modifier::empty()
+                        } else {
+                            Modifier::BOLD
+                        }),
                     ),
-                    Span::styled(detail, Style::default().fg(pal::c(pal::TEXT))),
+                    Span::styled(
+                        detail,
+                        Style::default().fg(pal::c(if sr.phase == Phase::Idle {
+                            pal::TEXT_DIM
+                        } else {
+                            pal::TEXT
+                        })),
+                    ),
                 ]));
             }
         }
@@ -3602,6 +3899,7 @@ impl Renderer {
             ("u", "balance".into(), d.view == ViewMode::Balance),
             ("b", "bandwidth".into(), d.view == ViewMode::Bandwidth),
             ("g", "gpus".into(), d.view == ViewMode::Gpus),
+            ("S", "slots".into(), d.view == ViewMode::Slots),
         ];
         if multi {
             items.push(("v", "compare".into(), d.view == ViewMode::Models));
@@ -7463,6 +7761,7 @@ mod tests {
             ViewMode::Bandwidth,
             ViewMode::Models,
             ViewMode::Gpus,
+            ViewMode::Slots,
         ];
         let sizes = [
             (1, 1),
