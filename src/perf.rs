@@ -1281,7 +1281,10 @@ impl PerfTracker {
             // The slot can still carry the previous request's prompt size on
             // the first sample, so always take the latest value.
             cur.prompt_tokens = s.prompt_tokens;
-            cur.cached_tokens = s.cache_tokens;
+            // llama.cpp resets n_prompt_tokens_cache to 0 when is_processing flips false.
+            if s.processing || s.cache_tokens > 0 {
+                cur.cached_tokens = s.cache_tokens;
+            }
             cur.cached_unknown = s.cache_unknown;
             cur.counted_at_end |= s.phase_unknown;
             cur.decoded = cur.decoded.max(s.decoded);
@@ -2415,5 +2418,39 @@ mod tests {
         assert!(p.decode_tps > 0.0, "decode_tps={}", p.decode_tps);
         assert_eq!(p.slot_rates[0].phase, Phase::Decode);
         assert_eq!(p.slot_rates[1].phase, Phase::Idle);
+    }
+
+    #[test]
+    fn keeps_cached_tokens_when_closing_poll_resets_to_zero() {
+        let mut p = PerfTracker::new();
+        let t0 = Instant::now();
+        p.observe(
+            &LiveStats {
+                processing: true,
+                id_task: 42,
+                prompt_tokens: 50_000,
+                cache_tokens: 49_500,
+                prompt_processed: 500,
+                decoded: 10,
+                decoded_present: true,
+                ..LiveStats::default()
+            },
+            t0,
+        );
+        p.observe(
+            &LiveStats {
+                processing: false,
+                id_task: 42,
+                prompt_tokens: 50_000,
+                cache_tokens: 0,
+                prompt_processed: 0,
+                decoded: 25,
+                decoded_present: true,
+                ..LiveStats::default()
+            },
+            t0 + Duration::from_millis(500),
+        );
+        let done = p.history.back().expect("finished request");
+        assert_eq!(done.cached_tokens, 49_500);
     }
 }
