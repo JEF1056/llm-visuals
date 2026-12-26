@@ -786,19 +786,47 @@ impl Renderer {
             .split(area);
 
         if rows[0].height > 0 {
-            let show_slots_right = d.view == ViewMode::Perf && !d.perf.slot_rates.is_empty();
-            if rows[0].width < 56 {
+            let perf_slots = d.view == ViewMode::Perf && !d.perf.slot_rates.is_empty();
+            if perf_slots {
+                let (top, gpu_area) = if rows[0].height >= 18 {
+                    let stack = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(10), Constraint::Length(8)])
+                        .split(rows[0]);
+                    (stack[0], Some(stack[1]))
+                } else {
+                    (rows[0], None)
+                };
+                if top.height >= 10 {
+                    if top.width < 56 {
+                        let stack = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(5), Constraint::Min(5)])
+                            .split(top);
+                        self.render_throughput(frame, stack[0], d);
+                        self.render_slots(frame, stack[1], d);
+                    } else {
+                        let split = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+                            .split(top);
+                        self.render_throughput(frame, split[0], d);
+                        self.render_slots(frame, split[1], d);
+                    }
+                } else {
+                    self.render_throughput(frame, top, d);
+                }
+                if let Some(gpu) = gpu_area {
+                    self.render_gpus(frame, gpu, d);
+                }
+            } else if rows[0].width < 56 {
                 if rows[0].height >= 10 {
                     let stack = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([Constraint::Length(5), Constraint::Min(5)])
                         .split(rows[0]);
                     self.render_throughput(frame, stack[0], d);
-                    if show_slots_right {
-                        self.render_slots(frame, stack[1], d);
-                    } else {
-                        self.render_gpus(frame, stack[1], d);
-                    }
+                    self.render_gpus(frame, stack[1], d);
                 } else {
                     self.render_throughput(frame, rows[0], d);
                 }
@@ -808,11 +836,7 @@ impl Renderer {
                     .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
                     .split(rows[0]);
                 self.render_throughput(frame, split[0], d);
-                if show_slots_right {
-                    self.render_slots(frame, split[1], d);
-                } else {
-                    self.render_gpus(frame, split[1], d);
-                }
+                self.render_gpus(frame, split[1], d);
             }
         }
         if rows[1].height > 0 {
@@ -1482,39 +1506,7 @@ impl Renderer {
                     format!("{k:<8}"),
                     Style::default().fg(pal::c(pal::TEXT_DIM)),
                 ));
-                spans.push(Span::styled(format!("{:<14}", v), Style::default().fg(pal::c(*c))));
-            }
-            if stat_col + 44 <= w && p.slot_rates.len() > 1 {
-                if let Some(sr) = p.slot_rates.get(row) {
-                    let (tag, col, text) = match sr.phase {
-                        Phase::Decode => (
-                            "DEC",
-                            pal::CYAN,
-                            format!("{} tok/s", fmt_rate(sr.decode_tps)),
-                        ),
-                        Phase::Prefill => (
-                            "PRF",
-                            pal::MAGENTA,
-                            format!("{} tok/s", fmt_rate(sr.prefill_tps)),
-                        ),
-                        _ => ("IDLE", pal::TEXT_MUTED, String::new()),
-                    };
-                    spans.push(Span::styled(
-                        format!("  S{} ", sr.id),
-                        Style::default().fg(pal::c(pal::TEXT_DIM)),
-                    ));
-                    spans.push(Span::styled(
-                        format!("{tag:<4} "),
-                        Style::default().fg(pal::c(col)).add_modifier(if sr.phase == Phase::Idle {
-                            Modifier::empty()
-                        } else {
-                            Modifier::BOLD
-                        }),
-                    ));
-                    if !text.is_empty() {
-                        spans.push(Span::styled(text, Style::default().fg(pal::c(pal::TEXT))));
-                    }
-                }
+                spans.push(Span::styled(v.clone(), Style::default().fg(pal::c(*c))));
             }
             lines.push(Line::from(spans));
         }
