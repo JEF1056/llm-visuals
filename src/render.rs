@@ -228,7 +228,6 @@ impl Renderer {
             ViewMode::Models => self.render_compare(frame, rows[2], d),
             ViewMode::Bandwidth => self.render_bandwidth(frame, rows[2], d),
             ViewMode::Gpus => self.render_gpu_info(frame, rows[2], d),
-            ViewMode::Slots => self.render_slots(frame, rows[2], d),
             _ => self.render_panels(frame, rows[2], d),
         }
         // A fresh alert has the key row to itself for a while: the panels
@@ -774,7 +773,6 @@ impl Renderer {
             | ViewMode::Balance
             | ViewMode::Bandwidth
             | ViewMode::Gpus
-            | ViewMode::Slots
             | ViewMode::Models => vec![
                 Constraint::Length(0),
                 Constraint::Length(ctx_h),
@@ -788,6 +786,7 @@ impl Renderer {
             .split(area);
 
         if rows[0].height > 0 {
+            let show_slots_right = d.view == ViewMode::Perf && !d.perf.slot_rates.is_empty();
             if rows[0].width < 56 {
                 if rows[0].height >= 10 {
                     let stack = Layout::default()
@@ -795,7 +794,11 @@ impl Renderer {
                         .constraints([Constraint::Length(5), Constraint::Min(5)])
                         .split(rows[0]);
                     self.render_throughput(frame, stack[0], d);
-                    self.render_gpus(frame, stack[1], d);
+                    if show_slots_right {
+                        self.render_slots(frame, stack[1], d);
+                    } else {
+                        self.render_gpus(frame, stack[1], d);
+                    }
                 } else {
                     self.render_throughput(frame, rows[0], d);
                 }
@@ -805,7 +808,11 @@ impl Renderer {
                     .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
                     .split(rows[0]);
                 self.render_throughput(frame, split[0], d);
-                self.render_gpus(frame, split[1], d);
+                if show_slots_right {
+                    self.render_slots(frame, split[1], d);
+                } else {
+                    self.render_gpus(frame, split[1], d);
+                }
             }
         }
         if rows[1].height > 0 {
@@ -1183,7 +1190,7 @@ impl Renderer {
         }
 
         let n = slots.len();
-        let use_cols = area.width >= 120 && n <= 4;
+        let use_cols = area.width >= (n as u16) * 60 && n <= 3;
         let chunks = if use_cols {
             Layout::default()
                 .direction(Direction::Horizontal)
@@ -3899,7 +3906,6 @@ impl Renderer {
             ("u", "balance".into(), d.view == ViewMode::Balance),
             ("b", "bandwidth".into(), d.view == ViewMode::Bandwidth),
             ("g", "gpus".into(), d.view == ViewMode::Gpus),
-            ("S", "slots".into(), d.view == ViewMode::Slots),
         ];
         if multi {
             items.push(("v", "compare".into(), d.view == ViewMode::Models));
@@ -7761,7 +7767,6 @@ mod tests {
             ViewMode::Bandwidth,
             ViewMode::Models,
             ViewMode::Gpus,
-            ViewMode::Slots,
         ];
         let sizes = [
             (1, 1),

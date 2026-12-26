@@ -22,8 +22,6 @@ pub enum ViewMode {
     Models,
     /// Every card in detail: live telemetry, hardware, PCIe, driver, kernel.
     Gpus,
-    /// Per-slot decode/prefill breakdown, rates, context bars, and sparklines.
-    Slots,
 }
 
 pub const VIEW_NAMES: &[&str] = &[
@@ -36,7 +34,6 @@ pub const VIEW_NAMES: &[&str] = &[
     "bandwidth",
     "models",
     "gpus",
-    "slots",
 ];
 
 impl ViewMode {
@@ -51,7 +48,6 @@ impl ViewMode {
             ViewMode::Bandwidth => "bandwidth",
             ViewMode::Models => "models",
             ViewMode::Gpus => "gpus",
-            ViewMode::Slots => "slots",
         }
     }
 
@@ -66,7 +62,6 @@ impl ViewMode {
             "bandwidth" => Ok(ViewMode::Bandwidth),
             "models" | "compare" => Ok(ViewMode::Models),
             "gpus" => Ok(ViewMode::Gpus),
-            "slots" => Ok(ViewMode::Slots),
             _ => Err(format!(
                 "`{s}` is not a view (expected one of: {})",
                 VIEW_NAMES.join(", ")

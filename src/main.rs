@@ -1703,7 +1703,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         KeyCode::Char('b') => view_mode = ViewMode::Bandwidth,
                         KeyCode::Char('v') => view_mode = ViewMode::Models,
                         KeyCode::Char('g') => view_mode = ViewMode::Gpus,
-                        KeyCode::Char('S') => view_mode = ViewMode::Slots,
                         // The details screen shows one card at a time when
                         // they do not all fit.
                         KeyCode::Right if view_mode == ViewMode::Gpus => {
